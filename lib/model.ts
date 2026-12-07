@@ -1,31 +1,31 @@
-// Token Radar, model radar-2.
+// Token Radar — the radar-2 scoring model.
 //
-// One snapshot of the protocol universe in, one ranked board out. The board
-// covers every slug on the snapshot's watchlist (the floor, never the
-// ceiling) and adds the early radar: pre-token protocols below the floor,
-// by TVL. A protocol is pre-token when its record carries no token at all
-// (no market cap, no CoinGecko id, no symbol). Live-token protocols are
-// kept apart and shown with the market's own values, never mixed into the
-// ranked board.
+// One sealed snapshot of the protocol universe in, one ranked board out.
+// The board ranks every slug on the snapshot's watchlist (the floor, never
+// the ceiling) and adds the early radar: pre-token protocols below the
+// floor, by TVL. A protocol is pre-token when its record carries no token
+// at all — no market cap, no CoinGecko id, no symbol. Live-token protocols
+// are kept apart and shown with the market's own values, never mixed into
+// the ranked board.
 //
-// Implied value follows only from the snapshot's own figures:
+// Implied value is computed only from the snapshot's own figures:
 //
-//   base          = tvl_usd x BASE_MULTIPLE
-//   growth        = clamp(change_7d, -60, 120) per cent
-//   relative      = growth - the category's median 7-day change
-//   growthMult    = 1 + (relative / 100) x GROWTH_WEIGHT
-//   maturity      = 0.6 + min(age_days, 1095) / 1095 x 0.4
-//   chains        = 1 + 0.02 x min(chains - 1, 5)
-//   implied       = max(1, round(base x growthMult x maturity x chains))
+//   base       = tvl_usd x BASE_MULTIPLE
+//   growth     = clamp(change_7d, -60, 120), in percent
+//   relative   = growth - the category's median 7-day change
+//   growthMult = 1 + (relative / 100) x GROWTH_WEIGHT
+//   maturity   = 0.6 + min(age_days, 1095) / 1095 x 0.4
+//   chains     = 1 + 0.02 x min(chains - 1, 5)
+//   implied    = max(1, round(base x growthMult x maturity x chains))
 //
-// Why relative growth: a DEX growing 5% in a week when every DEX grew 5%
-// is standing still; a lending protocol growing 5% while lending shrank 3%
-// is winning share. The category median is computed from the snapshot
-// itself, so no protocol name is ever special-cased and the same function
-// scores every row. Maturity is the time a protocol has run with no token:
-// the longer it has run, the more value a launch would have to recognise.
-// Chain count rewards reach: a protocol live on several chains has more
-// users to reward than a single-chain one of the same size.
+// Growth is relative on purpose: a DEX growing 5% in a week when every
+// DEX grew 5% is standing still, while a lending protocol growing 5% when
+// lending shrank 3% is winning share. The category median comes from the
+// snapshot itself, so no protocol name is ever special-cased and one
+// function scores every row. Maturity is the time a protocol has run with
+// no token: the longer it has run, the more value a launch would have to
+// recognise. Chain count rewards reach: a protocol live on several chains
+// has more users to reward than a single-chain one of the same size.
 
 /** One protocol entry: exactly the ten fields the sealed input carries. */
 export interface SnapshotProtocol {
@@ -178,21 +178,31 @@ export class SnapshotError extends Error {
 const DAY_MS = 86_400_000;
 
 /** A finite number, else `fallback`. */
-function finite(value: unknown, fallback: number): number {
+function finiteNumber(value: unknown, fallback: number): number {
   return typeof value === 'number' && Number.isFinite(value) ? value : fallback;
+}
+
+/** Clamp `n` into [`lo`, `hi`]. */
+function clamp(n: number, lo: number, hi: number): number {
+  return Math.min(hi, Math.max(lo, n));
+}
+
+/** Round to four decimals, for the board's model breakdown. */
+function round4(n: number): number {
+  return Math.round(n * 1e4) / 1e4;
 }
 
 /** A whole day count from `from` to `to`, clamped at zero; null when either date is absent or bad. */
 export function ageDays(asOf: string, listedAt: string | null): number | null {
   if (listedAt === null) return null;
-  const a = Date.parse(`${asOf}T00:00:00Z`);
-  const b = Date.parse(`${listedAt}T00:00:00Z`);
-  if (!Number.isFinite(a) || !Number.isFinite(b)) return null;
-  return Math.max(0, Math.floor((a - b) / DAY_MS));
+  const start = Date.parse(`${asOf}T00:00:00Z`);
+  const listed = Date.parse(`${listedAt}T00:00:00Z`);
+  if (!Number.isFinite(start) || !Number.isFinite(listed)) return null;
+  return Math.max(0, Math.floor((start - listed) / DAY_MS));
 }
 
 /** The median of a sorted list of numbers; 0 for an empty list. */
-function median(sorted: number[]): number {
+function medianOf(sorted: number[]): number {
   if (sorted.length === 0) return 0;
   const mid = Math.floor(sorted.length / 2);
   if (sorted.length % 2 === 1) return sorted[mid]!;
@@ -209,12 +219,32 @@ export function categoryMedians(protocols: SnapshotProtocol[]): Map<string, numb
     if (list) list.push(p.change_7d);
     else byCategory.set(key, [p.change_7d]);
   }
-  const out = new Map<string, number>();
+  const medians = new Map<string, number>();
   for (const [key, list] of byCategory) {
     list.sort((a, b) => a - b);
-    out.set(key, median(list));
+    medians.set(key, medianOf(list));
   }
-  return out;
+  return medians;
+}
+
+/** The growth multiplier from a clamped 7-day change and its category median. */
+function growthMultiplier(growthPct: number, categoryMedian: number, model: ModelConstants): { relativePct: number; growthMult: number } {
+  const relativePct = growthPct - categoryMedian;
+  const growthMult = 1 + (relativePct / 100) * model.growth_weight;
+  return { relativePct, growthMult };
+}
+
+/** The maturity multiplier from a protocol's age in days (null ages use the model's fallback). */
+function maturityMultiplier(age: number | null, model: ModelConstants): number {
+  const ageForModel = age ?? model.unknown_age_days;
+  const capped = clamp(ageForModel, 0, model.maturity_days);
+  return model.maturity_floor + (capped / model.maturity_days) * model.maturity_range;
+}
+
+/** The chain multiplier from the number of chains a protocol runs on. */
+function chainMultiplier(chainCount: number, model: ModelConstants): number {
+  const extra = Math.max(0, chainCount - 1);
+  return 1 + model.chain_step * Math.min(extra, model.chain_max);
 }
 
 /** The multipliers and the implied value one protocol gets under `model`. */
@@ -225,14 +255,10 @@ export function impliedValue(
   categoryMedian: number,
 ): { implied: number; growthPct: number; relativePct: number; growthMult: number; maturityMult: number; chainMult: number; age: number | null } {
   const age = ageDays(asOf, protocol.listed_at);
-  const rawGrowth = finite(protocol.change_7d, 0);
-  const growthPct = Math.min(model.growth_cap, Math.max(model.growth_floor, rawGrowth));
-  const relativePct = growthPct - categoryMedian;
-  const growthMult = 1 + (relativePct / 100) * model.growth_weight;
-  const ageForModel = age ?? model.unknown_age_days;
-  const maturityMult = model.maturity_floor + (Math.min(Math.max(ageForModel, 0), model.maturity_days) / model.maturity_days) * model.maturity_range;
-  const chainCount = Math.max(0, protocol.chains.length - 1);
-  const chainMult = 1 + model.chain_step * Math.min(chainCount, model.chain_max);
+  const growthPct = clamp(finiteNumber(protocol.change_7d, 0), model.growth_floor, model.growth_cap);
+  const { relativePct, growthMult } = growthMultiplier(growthPct, categoryMedian, model);
+  const maturityMult = maturityMultiplier(age, model);
+  const chainMult = chainMultiplier(protocol.chains.length, model);
   const base = protocol.tvl_usd * model.base_multiple;
   const implied = Math.max(1, Math.round(base * growthMult * maturityMult * chainMult));
   return { implied, growthPct, relativePct, growthMult, maturityMult, chainMult, age };
@@ -251,14 +277,19 @@ export function isRankable(p: SnapshotProtocol): boolean {
   return isPreToken(p) && p.category !== 'CEX' && !VERSIONED.test(p.name);
 }
 
-/** The snapshot's protocol by slug. */
-function bySlug(protocols: SnapshotProtocol[]): Map<string, SnapshotProtocol> {
+/** The snapshot's protocols by slug. */
+function indexBySlug(protocols: SnapshotProtocol[]): Map<string, SnapshotProtocol> {
   return new Map(protocols.map((p) => [p.slug, p]));
+}
+
+/** Compare two protocols by TVL descending, slug ascending as the tie-break. */
+function byTvlDesc(a: SnapshotProtocol, b: SnapshotProtocol): number {
+  return b.tvl_usd - a.tvl_usd || (a.slug < b.slug ? -1 : a.slug > b.slug ? 1 : 0);
 }
 
 /** The protocols the board ranks, strongest first, with ranks 1..n. */
 export function buildBoard(snapshot: Snapshot, model: ModelConstants = MODEL): BoardRow[] {
-  const index = bySlug(snapshot.protocols);
+  const index = indexBySlug(snapshot.protocols);
   const medians = categoryMedians(snapshot.protocols);
   const chosen = new Map<string, SnapshotProtocol>();
   // The watchlist is the floor: every slug on it is ranked, whatever its size.
@@ -269,11 +300,10 @@ export function buildBoard(snapshot: Snapshot, model: ModelConstants = MODEL): B
   // The early radar: pre-token protocols below the watchlist floor, by TVL, capped.
   const early = snapshot.protocols
     .filter((p) => !chosen.has(p.slug) && isRankable(p) && p.tvl_usd < snapshot.floor_usd)
-    .sort((a, b) => b.tvl_usd - a.tvl_usd || (a.slug < b.slug ? -1 : a.slug > b.slug ? 1 : 0))
+    .sort(byTvlDesc)
     .slice(0, EARLY_ROWS);
   for (const p of early) chosen.set(p.slug, p);
 
-  const round4 = (n: number): number => Math.round(n * 1e4) / 1e4;
   const scored = [...chosen.values()].map((p) => {
     const medianPct = medians.get(p.category ?? 'Other') ?? 0;
     const v = impliedValue(p, snapshot.as_of, model, medianPct);
@@ -318,7 +348,7 @@ export function stepText(step: FarmStep): string {
 }
 
 /** The first chain a protocol names, or a neutral phrase. */
-function chainOf(p: SnapshotProtocol): string {
+function firstChain(p: SnapshotProtocol): string {
   return p.chains.length > 0 ? p.chains[0]! : 'its main chain';
 }
 
@@ -355,6 +385,17 @@ function actionFor(p: SnapshotProtocol, capital: number, chain: string): string 
   return `Deposit $${capital} of USDC into ${name} on ${chain} and keep the position open.`;
 }
 
+/** The second-chain step for multi-chain protocols: a second footprint for the same wallet. */
+function secondChainStep(p: SnapshotProtocol, capital: number): FarmStep {
+  const second = p.chains[1]!;
+  const half = Math.round(capital / 2);
+  return {
+    text: `Repeat a smaller position of $${half} on ${second}, the protocol's second chain, so the same wallet leaves a footprint on two chains.`,
+    cost: `$${half} of capital and about $4 of gas`,
+    time: '15 minutes',
+  };
+}
+
 /**
  * A protocol's farm plan: seven steps, each an action with a cost and a time.
  * The plan is derived from the protocol's own record (category, chains, TVL,
@@ -364,10 +405,9 @@ function actionFor(p: SnapshotProtocol, capital: number, chain: string): string 
  * activity is a second footprint for the same wallet.
  */
 export function farmSteps(p: SnapshotProtocol, age: number | null): FarmStep[] {
-  const chain = chainOf(p);
+  const chain = firstChain(p);
   const capital = capitalFor(p);
   const hold = holdDaysFor(age);
-  const action = actionFor(p, capital, chain);
   const steps: FarmStep[] = [
     {
       text: `Use a fresh wallet that holds only the funds you plan to farm, and keep its seed phrase offline.`,
@@ -375,7 +415,7 @@ export function farmSteps(p: SnapshotProtocol, age: number | null): FarmStep[] {
       time: '5 minutes',
     },
     {
-      text: action,
+      text: actionFor(p, capital, chain),
       cost: `$${capital} of capital and about $${capital >= 150 ? 8 : 4} of gas`,
       time: '15 minutes to set up',
     },
@@ -400,14 +440,7 @@ export function farmSteps(p: SnapshotProtocol, age: number | null): FarmStep[] {
       time: '5 minutes',
     },
   ];
-  if (p.chains.length > 1) {
-    const second = p.chains[1]!;
-    steps.splice(3, 0, {
-      text: `Repeat a smaller position of $${Math.round(capital / 2)} on ${second}, the protocol's second chain, so the same wallet leaves a footprint on two chains.`,
-      cost: `$${Math.round(capital / 2)} of capital and about $4 of gas`,
-      time: '15 minutes',
-    });
-  }
+  if (p.chains.length > 1) steps.splice(3, 0, secondChainStep(p, capital));
   return steps;
 }
 
